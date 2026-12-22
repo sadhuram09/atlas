@@ -192,7 +192,7 @@ Decomposes a complex task into a dependency DAG. Each node is a subtask with its
 Calls the Groq LLM to generate implementation code and a corresponding test file. On retry attempts, the prompt is enriched by the PromptEnhancer with the raw pytest failure output and any matching patterns from FailureMemory, giving the model concrete context about what broke and how similar issues were fixed before.
 
 ### 3. VerifierAgent
-Passes the CoderAgent's artifacts to DockerSandbox, which writes them to a temporary directory, mounts it read-only into a `python:3.12-slim` container with `network=none`, and runs `pytest`. The container is destroyed after each run. The VerifierAgent parses pytest stdout into a `TestResult` (passed, test count, failed test names) and returns a binary verdict to the Orchestrator.
+Passes the CoderAgent's artifacts to DockerSandbox, which writes them to a temporary directory, mounts it read-only into a container with `network=none`, and runs `pytest`. The image (`python:3.12-slim` plus pytest) is built automatically on the first run, which needs internet once. The container is destroyed after each run. The VerifierAgent parses pytest stdout into a `TestResult` (passed, test count, failed test names) and returns a binary verdict to the Orchestrator.
 
 ### 4. Governor
 A singleton that tracks per-task token spend and enforces budget policy before every LLM call. When budget utilisation crosses 70%, the Governor downgrades model tier by one step (POWERFUL → BALANCED, BALANCED → FAST). Above 90% it forces FAST for all remaining calls. This means a task that hits trouble and burns extra retries doesn't silently overspend — it automatically switches to cheaper models.

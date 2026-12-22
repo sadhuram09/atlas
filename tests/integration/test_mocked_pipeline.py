@@ -158,9 +158,9 @@ def fresh_app():
     ASGITransport skips the ASGI lifespan, so we pre-initialize app.state.
     TaskService is a plain in-memory dict — safe to construct directly.
 
-    failure_memory is NOT initialized here intentionally: the fast-path tests
-    (score ≤ 3 → CriticLoop) never touch it, and loading sentence-transformers
-    takes ~25s + crashes on repeated calls within the same process.
+    failure_memory is NOT initialized here intentionally: loading
+    sentence-transformers takes ~25s + crashes on repeated calls within the same
+    process. The memory flow is tested in test_memory_guides_retries.py.
     """
     from atlas.api.task_service import TaskService
 

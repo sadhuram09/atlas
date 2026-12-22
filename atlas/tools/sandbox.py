@@ -18,8 +18,10 @@ Why Docker?
   - Automatic cleanup after each run
 
 How it works:
+  0. Once: build a small image with pytest inside (needs internet that one time).
+     The test container has no network, so it cannot install pytest itself.
   1. Write artifacts to a temp directory on the host
-  2. Mount that directory into a python:3.12-slim container (read-only)
+  2. Mount that directory into a container of that image (read-only)
   3. Run `pytest test_solution.py -v` inside the container
   4. Capture stdout/stderr + exit code
   5. Parse the pytest output into a TestResult
@@ -40,7 +42,9 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import uuid
 from pathlib import Path
 
 from atlas.contracts import Artifact, TestResult
@@ -67,7 +71,13 @@ class DockerSandbox:
             print(result.stdout)  # pytest output with failure details
     """
 
-    IMAGE = "python:3.12-slim"
+    # Change the tag whenever IMAGE_DOCKERFILE changes, so it gets rebuilt
+    IMAGE = "atlas-sandbox:py3.12-pytest8"
+    IMAGE_DOCKERFILE = "FROM python:3.12-slim\nRUN pip install --no-cache-dir 'pytest>=8,<9'\n"
+
+    # Subtasks run in parallel threads: only one of them should build the image
+    _image_ready: bool = False
+    _image_lock = threading.Lock()
 
     # Cached per process lifetime — Docker availability doesn't change mid-run.
     # None = not yet checked, True/False = result of first check (B3).
@@ -182,8 +192,33 @@ class DockerSandbox:
 
         return test_result
 
+    def _ensure_image(self) -> None:
+        """Build the sandbox image the first time it is needed."""
+        with DockerSandbox._image_lock:
+            if DockerSandbox._image_ready:
+                return
+
+            found = subprocess.run(["docker", "image", "inspect", self.IMAGE], capture_output=True)
+            if found.returncode != 0:
+                log.info("sandbox_image_build_start", image=self.IMAGE)
+                try:
+                    build = subprocess.run(
+                        ["docker", "build", "-t", self.IMAGE, "-"],
+                        input=self.IMAGE_DOCKERFILE, capture_output=True, text=True, timeout=300,
+                    )
+                except subprocess.TimeoutExpired as e:
+                    raise SandboxError("Building the sandbox image took over 5 minutes") from e
+                if build.returncode != 0:
+                    raise SandboxError(f"Could not build the sandbox image: {build.stderr[-500:]}")
+                log.info("sandbox_image_build_complete", image=self.IMAGE)
+
+            DockerSandbox._image_ready = True
+
     def _run_in_docker(self, tmpdir: Path, test_filename: str) -> dict:
         """Run pytest inside a Docker container."""
+        self._ensure_image()
+        container = f"atlas-sandbox-{uuid.uuid4().hex[:12]}"
+
         # Convert Windows path to Docker-compatible format if needed
         mount_path = str(tmpdir)
         if sys.platform == "win32":
@@ -195,15 +230,16 @@ class DockerSandbox:
         cmd = [
             "docker", "run",
             "--rm",                          # Delete container after run
+            "--name", container,             # So a timeout can stop it
             "--network", "none",             # No internet access
             f"--memory={self.memory_limit}", # Memory cap
             "--cpus=1",                      # CPU cap
             "-v", f"{mount_path}:/code:ro",  # Mount code read-only
             "-w", "/code",                   # Working directory
             self.IMAGE,
-            "sh", "-c",
-            f"pip install pytest -q --no-cache-dir 2>/dev/null && "
-            f"python -m pytest {test_filename} -v --tb=short --no-header 2>&1",
+            "python", "-B", "-m", "pytest", test_filename,
+            "-v", "--tb=short", "--no-header",
+            "-p", "no:cacheprovider",        # /code is read-only
         ]
 
         try:
@@ -211,7 +247,7 @@ class DockerSandbox:
                 cmd,
                 capture_output=True,
                 text=True,
-                timeout=self.timeout + 30,  # Extra 30s for pip install
+                timeout=self.timeout + 10,  # Extra 10s for container start-up
             )
             return {
                 "stdout": proc.stdout,
@@ -219,6 +255,8 @@ class DockerSandbox:
                 "exit_code": proc.returncode,
             }
         except subprocess.TimeoutExpired:
+            # The timeout only stops the docker command, not the container
+            subprocess.run(["docker", "rm", "-f", container], capture_output=True)
             return {
                 "stdout": "",
                 "stderr": f"Docker container timed out after {self.timeout}s",
