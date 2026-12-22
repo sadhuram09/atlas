@@ -225,6 +225,8 @@ class Orchestrator:
         """
         previous_code = ""
         test_failure = ""
+        last_failed_code = ""
+        last_failure_output = ""
         memory_patterns_used = 0
         last_test_result: TestResult | None = None
 
@@ -279,6 +281,7 @@ class Orchestrator:
                     "attempt": attempt,
                     "previous_code": previous_code,
                     "test_failure": test_failure,
+                    "tier": decision.approved_tier,
                 },
             )
 
@@ -342,14 +345,14 @@ class Orchestrator:
 
             if passed:
                 # ── MEMORY: store fix pattern if this was a retry ─────
-                if attempt > 0 and previous_code:
+                if last_failed_code and impl:
                     failure_memory.store(
                         task_id=self.task_id,
                         subtask_title=node.title,
                         language=request.language,
-                        error_output=test_failure,
-                        failed_code=previous_code,
-                        fixed_code=impl["content"] if impl else previous_code,
+                        error_output=last_failure_output,
+                        failed_code=last_failed_code,
+                        fixed_code=impl["content"],
                         test_count=test_result.test_count,
                     )
 
@@ -362,6 +365,10 @@ class Orchestrator:
                     "failed_tests": [],
                     "memory_patterns_used": memory_patterns_used,
                 }
+
+            # Remember what failed BEFORE the next attempt overwrites it
+            last_failed_code = previous_code
+            last_failure_output = test_failure
 
             event_store.append(
                 self.task_id, EventKind.SUBTASK_RETRY,

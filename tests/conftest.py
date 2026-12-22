@@ -18,6 +18,21 @@ from fastapi.testclient import TestClient
 from atlas.api.app import create_app
 
 
+@pytest.fixture(autouse=True)
+def isolated_failure_memory(tmp_path, monkeypatch):
+    """Keep tests away from the real atlas_memory/ folder and from each other."""
+    import atlas.memory.failure_memory as fm
+
+    monkeypatch.setattr(fm, "MEMORY_DIR", tmp_path / "memory")
+    monkeypatch.setattr(fm, "INDEX_PATH", tmp_path / "memory" / "failures.index")
+    monkeypatch.setattr(fm, "META_PATH", tmp_path / "memory" / "failures_meta.json")
+    monkeypatch.setattr(fm.failure_memory, "_patterns", [])
+    monkeypatch.setattr(fm.failure_memory, "_index", None)
+    monkeypatch.setattr(fm.failure_memory, "_embedder", None)
+    monkeypatch.setattr(fm.failure_memory, "_use_faiss", False)
+    monkeypatch.setattr(fm.failure_memory, "_available", False)
+
+
 @pytest.fixture(scope="function")
 def app():
     """

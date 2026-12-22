@@ -25,6 +25,8 @@ from atlas.contracts import (
 from atlas.contracts_v2 import EventKind
 from atlas.event_store import event_store
 from atlas.logging import get_logger
+from atlas.memory.failure_memory import failure_memory
+from atlas.memory.prompt_enhancer import prompt_enhancer
 
 log = get_logger(__name__)
 
@@ -51,6 +53,8 @@ class CriticLoop:
 
         previous_code: str = ""
         test_failure: str = ""
+        last_failed_code: str = ""
+        last_failure_output: str = ""
         test_result: TestResult | None = None
 
         for attempt in range(request.max_retries + 1):
@@ -60,10 +64,22 @@ class CriticLoop:
             await self.svc.update_status(self.task_id, TaskStatus.CODING)
             await self._emit(EventType.AGENT_STARTED, {"agent": AgentRole.CODER, "attempt": attempt})
 
+            # ── MEMORY: add fixes that worked for similar past errors ─
+            description = request.description
+            patterns_used = 0
+            if attempt > 0 and test_failure:
+                enhanced = prompt_enhancer.enhance_retry_prompt(
+                    original_prompt=request.description,
+                    error_output=test_failure,
+                    language=request.language,
+                )
+                description = enhanced.enhanced_prompt
+                patterns_used = enhanced.patterns_used
+
             event_store.append(
                 self.task_id, EventKind.AGENT_CALLED,
                 agent=AgentRole.CODER,
-                payload={"attempt": attempt},
+                payload={"attempt": attempt, "memory_patterns_used": patterns_used},
             )
 
             coder_msg = AgentMessage(
@@ -72,7 +88,7 @@ class CriticLoop:
                 to_agent=AgentRole.CODER,
                 payload={
                     "task_title": request.title,
-                    "task_description": request.description,
+                    "task_description": description,
                     "language": request.language,
                     "attempt": attempt,
                     "previous_code": previous_code,
@@ -167,6 +183,17 @@ class CriticLoop:
 
             # ── VERDICT ───────────────────────────────────────────────
             if passed:
+                if last_failed_code and impl:
+                    failure_memory.store(
+                        task_id=self.task_id,
+                        subtask_title=request.title,
+                        language=request.language,
+                        error_output=last_failure_output,
+                        failed_code=last_failed_code,
+                        fixed_code=impl["content"],
+                        test_count=test_result.test_count,
+                    )
+
                 await self.svc.update_status(self.task_id, TaskStatus.COMPLETED)
                 event_store.append(
                     self.task_id, EventKind.TASK_COMPLETED,
@@ -180,6 +207,10 @@ class CriticLoop:
                 })
                 self.log.info("critic_loop_success", attempt=attempt, test_count=test_result.test_count)
                 return
+
+            # Remember what failed BEFORE the next attempt overwrites it
+            last_failed_code = previous_code
+            last_failure_output = test_failure
 
             retries_left = request.max_retries - attempt - 1
             self.log.warning("critic_loop_retry", attempt=attempt, retries_left=retries_left, failed_tests=test_result.failed_tests)

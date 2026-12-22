@@ -35,9 +35,9 @@ Fallback:
 
 from __future__ import annotations
 
-import hashlib
+import difflib
 import json
-import os
+import re
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -122,18 +122,23 @@ class FailureMemory:
             import faiss
             import numpy as np
 
-            if INDEX_PATH.exists() and META_PATH.exists():
+            self._load_metadata()
+            if INDEX_PATH.exists():
                 self._index = faiss.read_index(str(INDEX_PATH))
-                self._load_metadata()
+
+            # Row N of the index must describe pattern N. If they differ
+            # (e.g. unusable patterns were dropped on load), rebuild it.
+            if self._index is None or self._index.ntotal != len(self._patterns):
+                self._index = faiss.IndexFlatIP(384)  # Inner product = cosine similarity
+                for p in self._patterns:
+                    self._index.add(np.array([self._embed(p.error_summary)], dtype=np.float32))
+                log.info("memory_index_built", patterns=len(self._patterns), dims=384)
+            else:
                 log.info(
                     "memory_index_loaded",
                     patterns=len(self._patterns),
                     index_size=self._index.ntotal,
                 )
-            else:
-                # Create a new flat L2 index (384 = MiniLM embedding size)
-                self._index = faiss.IndexFlatIP(384)  # Inner product = cosine similarity
-                log.info("memory_index_created", type="IndexFlatIP", dims=384)
 
             self._use_faiss = True
         except ImportError:
@@ -149,7 +154,12 @@ class FailureMemory:
         if META_PATH.exists():
             try:
                 data = json.loads(META_PATH.read_text())
-                self._patterns = [FailurePattern(**p) for p in data]
+                loaded = [FailurePattern(**p) for p in data]
+                # Older versions saved the fixed code as the "failed" code too.
+                # Those records teach nothing, so leave them out.
+                self._patterns = [p for p in loaded if p.failed_code.strip() != p.fixed_code.strip()]
+                if len(self._patterns) < len(loaded):
+                    log.warning("memory_unusable_patterns_dropped", count=len(loaded) - len(self._patterns))
                 log.info("memory_metadata_loaded", count=len(self._patterns))
             except Exception as e:
                 log.warning("memory_metadata_load_failed", error=str(e))
@@ -177,17 +187,21 @@ class FailureMemory:
         """
         Store a failure+fix pair in the memory index.
 
-        Called by the Orchestrator when a subtask passes after ≥1 retry.
-        The error_output is the actual pytest output from the failed attempt.
+        Called when code passes after ≥1 failed attempt (Orchestrator and CriticLoop).
+        error_output and failed_code must come from the FAILED attempt.
 
-        Returns the stored pattern, or None if storage failed.
+        Returns the stored pattern, or None if there was nothing to learn.
         """
         if not self._available:
             return None
 
-        # Extract error type from pytest output
+        # Same code before and after means only the tests changed: no fix to learn
+        if failed_code.strip() == fixed_code.strip():
+            log.info("memory_store_skipped", reason="code did not change")
+            return None
+
         error_type = self._extract_error_type(error_output)
-        error_summary = error_output[:500]
+        error_summary = self._error_signature(error_output)
 
         # Generate fix description
         fix_description = self._describe_fix(failed_code, fixed_code)
@@ -213,12 +227,7 @@ class FailureMemory:
                 import numpy as np
                 import faiss
 
-                embedding = self._embedder.encode([error_summary])[0]
-                # Normalise for cosine similarity via inner product
-                norm = np.linalg.norm(embedding)
-                if norm > 0:
-                    embedding = embedding / norm
-
+                embedding = self._embed(error_summary)
                 self._index.add(np.array([embedding], dtype=np.float32))
                 self._embeddings.append(embedding.tolist())
 
@@ -256,7 +265,7 @@ class FailureMemory:
         if not self._available or not self._patterns:
             return []
 
-        error_summary = error_output[:500]
+        error_summary = self._error_signature(error_output)
 
         if self._use_faiss and self._embedder is not None:
             results = self._faiss_search(error_summary, language, top_k)
@@ -278,12 +287,7 @@ class FailureMemory:
         try:
             import numpy as np
 
-            query_embedding = self._embedder.encode([error_summary])[0]
-            norm = np.linalg.norm(query_embedding)
-            if norm > 0:
-                query_embedding = query_embedding / norm
-
-            query = np.array([query_embedding], dtype=np.float32)
+            query = np.array([self._embed(error_summary)], dtype=np.float32)
             k = min(top_k * 2, self._index.ntotal)  # Fetch extra, filter by language
             if k == 0:
                 return []
@@ -326,7 +330,7 @@ class FailureMemory:
 
         Uses Jaccard similarity on word tokens — not semantic but better than nothing.
         """
-        query_words = set(error_summary.lower().split())
+        query_words = set(self._match_text(error_summary).split())
         if not query_words:
             return []
 
@@ -336,7 +340,7 @@ class FailureMemory:
             if language and pattern.language != language:
                 continue
 
-            pattern_words = set(pattern.error_summary.lower().split())
+            pattern_words = set(self._match_text(pattern.error_summary).split())
             if not pattern_words:
                 continue
 
@@ -359,12 +363,41 @@ class FailureMemory:
             for rank, (score, pattern) in enumerate(scored[:top_k])
         ]
 
+    def _embed(self, error_summary: str):
+        """Embed an error as a unit vector, so inner product = cosine similarity."""
+        import numpy as np
+
+        vector = self._embedder.encode([self._match_text(error_summary)])[0]
+        norm = np.linalg.norm(vector)
+        return vector / norm if norm > 0 else vector
+
     @staticmethod
-    def _extract_error_type(error_output: str) -> str:
+    def _error_signature(output: str) -> str:
+        """
+        Keep only the lines that describe the error.
+
+        Every pytest run starts with the same header. Comparing that text made
+        unrelated errors look alike. Pytest marks the error itself with "E   ".
+        """
+        lines = [line[1:].strip() for line in output.splitlines() if re.match(r"E\s", line)]
+        if not lines:
+            lines = [line.strip() for line in output.splitlines() if line.startswith("FAILED ")]
+        signature = "\n".join(line for line in lines if line)
+        return (signature or output.strip())[:500]
+
+    @staticmethod
+    def _match_text(error_summary: str) -> str:
+        """Hide exact numbers, so "assert -1 == 5" is close to "assert 1 == 7"."""
+        return re.sub(r"-?\b\d+(?:\.\d+)?\b", "N", error_summary).lower()
+
+    @classmethod
+    def _extract_error_type(cls, error_output: str) -> str:
         """Extract the Python exception type from pytest output."""
-        import re
-        # Look for "ExceptionType: message" pattern
-        match = re.search(r"([\w]+Error|[\w]+Exception|[\w]+Warning):", error_output)
+        signature = cls._error_signature(error_output)
+        # Pytest prints a bare assert as "assert x == y", with no exception name
+        if signature.startswith("assert "):
+            return "AssertionError"
+        match = re.search(r"\b(\w*(?:Error|Exception))\b", signature)
         if match:
             return match.group(1)
         if "FAILED" in error_output:
@@ -372,26 +405,18 @@ class FailureMemory:
         return "UnknownError"
 
     @staticmethod
-    def _describe_fix(failed_code: str, fixed_code: str) -> str:
-        """Generate a one-line description of what changed between attempts."""
-        failed_lines = set(failed_code.splitlines())
-        fixed_lines = set(fixed_code.splitlines())
-
-        added = fixed_lines - failed_lines
-        removed = failed_lines - fixed_lines
-
-        if not added and not removed:
-            return "Minor formatting or whitespace change"
+    def _describe_fix(failed_code: str, fixed_code: str, max_lines: int = 3) -> str:
+        """Describe what changed between attempts: the first few lines out and in."""
+        diff = list(difflib.ndiff(failed_code.splitlines(), fixed_code.splitlines()))
+        removed = [d[2:].strip()[:100] for d in diff if d.startswith("- ") and d[2:].strip()]
+        added = [d[2:].strip()[:100] for d in diff if d.startswith("+ ") and d[2:].strip()]
 
         parts = []
         if removed:
-            sample = next(iter(removed)).strip()[:60]
-            parts.append(f"Removed: {sample}")
+            parts.append("Removed: " + "; ".join(removed[:max_lines]))
         if added:
-            sample = next(iter(added)).strip()[:60]
-            parts.append(f"Added: {sample}")
-
-        return " | ".join(parts) if parts else "Code restructured"
+            parts.append("Added: " + "; ".join(added[:max_lines]))
+        return " | ".join(parts) if parts else "Minor formatting or whitespace change"
 
     @property
     def pattern_count(self) -> int:

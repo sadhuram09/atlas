@@ -131,7 +131,7 @@ class CoderAgent(BaseAgent):
         raw_response = await self.complete(
             prompt=prompt,
             system=system,
-            tier=ModelTier.BALANCED,
+            tier=ModelTier(payload.get("tier", ModelTier.BALANCED)),
             max_tokens=4096,
             temperature=0.1,  # Low temp = precise, deterministic code
         )
